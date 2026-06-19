@@ -1,103 +1,174 @@
-# Loki Logs and Prometheus Metrics
+# Kubernetes Observability Stack
 
-This repo contains all the code needed to follow along with our **[YouTube Tutorial](https://youtu.be/0POI5E7Uzjo)** or **[Written Article](https://rslim087a.github.io/rayanslim/lesson.html?course=loki-prometheus-grafana-course&lesson=introduction)**.
+A complete logging and monitoring platform built on Kubernetes — combining **Loki** (logs), **Prometheus** (metrics), **Grafana** (visualization), and a custom **Python metrics exporter** that converts application logs into Prometheus metrics in real time.
+
+This project demonstrates a production-style observability pipeline running entirely on a local Kubernetes cluster (Docker Desktop), provisioned with Helm and Kubernetes manifests.
+
+---
+
+## Architecture
+
+```
+                     ┌─────────────────┐
+                     │   Log Generator   │
+                     │   (flog, JSON)     │
+                     └────────┬─────────┘
+                              │ writes to
+                              ▼
+                     ┌─────────────────┐
+                     │  Shared Volume    │
+                     │  (PVC)            │
+                     └───┬─────────┬────┘
+                         │         │
+              tails logs │         │ tails logs
+                         ▼         ▼
+              ┌──────────────┐  ┌─────────────────────┐
+              │   Promtail    │  │  Metrics Exporter     │
+              │  (ships logs) │  │  (prometheus_client)  │
+              └──────┬───────┘  └──────────┬───────────┘
+                     │                      │
+                     ▼                      ▼ /metrics
+              ┌─────────────┐      ┌──────────────────┐
+              │     Loki     │      │    Prometheus      │
+              │ (log store)  │      │  (metrics store)   │
+              └──────┬──────┘      └─────────┬──────────┘
+                     │                        │
+                     └───────────┬────────────┘
+                                 ▼
+                          ┌─────────────┐
+                          │   Grafana    │
+                          │ (dashboards) │
+                          └─────────────┘
+```
+
+**Flow:** A log generator continuously writes synthetic HTTP access logs to a shared volume. Promtail tails the file and ships logs to Loki. In parallel, a custom Python exporter tails the same file, parses each line, and exposes Prometheus-compatible metrics (`http_requests_total`, `http_request_duration_seconds`, etc.) on port `8082`. Prometheus scrapes these metrics via a `ServiceMonitor`, and Grafana visualizes both logs (via Loki) and metrics (via Prometheus) in unified dashboards.
+
+---
+
+## Stack
+
+| Component | Role | Version |
+|---|---|---|
+| **Loki** | Log aggregation & storage | 6.29.0 |
+| **Promtail** | Log shipping agent | 3.4.3 |
+| **kube-prometheus-stack** | Prometheus + Alertmanager + Operator | 70.7.0 |
+| **Grafana** | Dashboards & visualization | bundled |
+| **Custom Metrics Exporter** | Python app exposing Prometheus metrics from logs | — |
+| **flog** | Synthetic log generator | 0.4.3 |
+
+---
 
 ## Prerequisites
 
-To follow along with this tutorial, you'll need:
+- Kubernetes cluster (tested on Docker Desktop, Windows)
+- `kubectl` configured against the cluster
+- `helm` v3+
+- `helm repo add grafana https://grafana.github.io/helm-charts`
+- `helm repo add prometheus-community https://prometheus-community.github.io/helm-charts`
 
-- kubectl installed and configured ([https://youtu.be/IBkU4dghY0Y](https://youtu.be/IBkU4dghY0Y))
-- Helm installed: [https://rslim087a.github.io/rayanslim/lesson.html?course=prometheus-grafana-monitoring-course&lesson=helm-installation](https://rslim087a.github.io/rayanslim/lesson.html?course=prometheus-grafana-monitoring-course&lesson=helm-installation)
+---
 
-**Become a Cloud and DevOps Engineer:** [https://rslim087a.github.io/rayanslim](https://rslim087a.github.io/rayanslim)
+## Installation
 
-## Handy URLs
-
-- Loki Helm Repository: https://grafana.github.io/helm-charts/
-- Loki values.yaml: https://github.com/grafana/loki/blob/main/production/helm/loki/values.yaml
-- Prometheus Helm Repository: https://prometheus-community.github.io/helm-charts
-- Prometheus values.yaml: https://github.com/prometheus-community/helm-charts/blob/main/charts/kube-prometheus-stack/values.yaml
-
-## Installing Loki
-
-Installing loki if custom-values.yaml file isn't present 
-
-***Some parameters may be missing; best to refer to the video tutorial for complete setup instructions).***
+### 1. Install Loki
 
 ```bash
-helm install loki grafana/loki --version 6.29.0 --namespace monitoring \
-  --set deploymentMode=SingleBinary \
-  --set loki.auth_enabled=false \
-  --set singleBinary.replicas=1 \
-  --set write.replicas=0 \
-  --set read.replicas=0 \
-  --set backend.replicas=0 \
-  --set loki.commonConfig.replication_factor=1 \
-  --set loki.storage.type=filesystem \
-  --set loki.storage.filesystem.directory=/var/loki/chunks \
-  --set loki.useTestSchema=true \
-  --set chunksCache.enabled=false \
-  --set resultsCache.enabled=false \
-  --set test.enabled=false
+helm install loki grafana/loki --namespace monitoring --create-namespace --version 6.29.0 --values loki/loki-values.yaml
 ```
-### Testing Loki
 
-port-forward
+### 2. Install kube-prometheus-stack (Prometheus + Grafana)
 
 ```bash
-kubectl port-forward --namespace monitoring svc/loki-gateway 3100:80
+helm install prometheus prometheus-community/kube-prometheus-stack --namespace monitoring --create-namespace --version 70.7.0 --values prometheus/prometheus-values.yaml
 ```
 
-send test logs
+### 3. Deploy the logging & metrics pipeline
 
 ```bash
-curl -H "Content-Type: application/json" -H "X-Scope-OrgID: fake" -XPOST -s "http://localhost:3100/loki/api/v1/push" \
-  --data-raw '{"streams": [{"stream": {"job": "test"}, "values": [["'$(date +%s)'000000000", "test log entry"]]}]}'
+kubectl apply -f manifests/monitoring-stack.yaml
 ```
 
-query for the same logs
+This deploys:
+- A `PersistentVolumeClaim` for shared log storage
+- The `log-generator` deployment (flog)
+- The `promtail` deployment + ConfigMap
+- The `metrics-exporter` deployment, service, and `ServiceMonitor`
 
+---
+
+## Verifying the Stack
+
+**Check all pods are running:**
 ```bash
-curl -H "X-Scope-OrgID: fake" "http://localhost:3100/loki/api/v1/query_range" --data-urlencode 'query={job="test"}'
+kubectl get pods -n monitoring
 ```
 
-## Installing kube-prometheus-stack
-
-Installing kube-prometheus-stack if custom-values.yaml file isn't present. This adds loki as an additional data source.
-
-***Some parameters may be missing; best to refer to the video tutorial for complete setup instructions).***
-
+**Loki — confirm it's receiving logs:**
 ```bash
-helm install prometheus prometheus-community/kube-prometheus-stack --version 45.7.1 \
-  --namespace monitoring \
-  --set "grafana.additionalDataSources[0].name=Loki" \
-  --set "grafana.additionalDataSources[0].type=loki" \
-  --set "grafana.additionalDataSources[0].url=http://loki-gateway.monitoring.svc.cluster.local" \
-  --set "grafana.additionalDataSources[0].access=proxy"
+kubectl port-forward -n monitoring svc/loki-gateway 3100:80
+curl http://localhost:3100/loki/api/v1/labels
 ```
 
-### Testing Prometheus
-
-port-forward
-
+**Prometheus — confirm targets are healthy:**
 ```bash
-kubectl port-forward -n monitoring svc/prometheus-operated 9090:9090
+kubectl port-forward -n monitoring svc/prometheus-kube-prometheus-prometheus 9090:9090
 ```
+Visit `http://localhost:9090/targets` and confirm `metrics-exporter` is `UP`.
 
-### Testing Grafana
+**Grafana — view dashboards:**
+```bash
+kubectl port-forward -n monitoring svc/prometheus-grafana 3000:80
+```
+Visit `http://localhost:3000`
 
-Access grafana password
-
+Get the admin password:
 ```bash
 kubectl get secret -n monitoring prometheus-grafana -o jsonpath="{.data.admin-password}" | base64 --decode
 ```
 
-port-forward
+---
 
-```bash
-kubectl port-forward -n monitoring svc/grafana 3000:80
+## Custom Metrics Exporter
+
+The `metrics-exporter` is a small Python service (`log_to_metrics.py`) that:
+
+1. Tails a shared JSON log file written by the log generator
+2. Parses each line for `method`, `status`, and `bytes`
+3. Updates Prometheus metrics using the `prometheus_client` library:
+   - `http_requests_total{method, status, path}`
+   - `http_request_duration_seconds{method, path}`
+   - `http_response_size_bytes{method, path}`
+   - `http_status_codes{status}`
+4. Exposes them on `:8082/metrics` for Prometheus to scrape
+
+This pattern — **deriving metrics from unstructured logs** — mirrors real-world scenarios where teams need numeric observability from systems that only emit text logs.
+
+---
+
+## Key Engineering Challenges Solved
+
+- **CRD version conflicts** during `kube-prometheus-stack` upgrades, resolved via clean reinstall and version pinning
+- **ServiceMonitor scrape timeouts**, tuned `interval`/`scrapeTimeout` to match exporter response behavior
+- **Windows/Docker Desktop port-forwarding quirks**, including stale `kubectl exec` sessions and API server timeouts, resolved via Docker Desktop restarts and direct pod-level forwarding
+- **kubectl context conflicts** between local Docker Desktop and AWS EKS clusters
+
+---
+
+## Repository Structure
+
+```
+.
+├── loki/
+│   └── loki-values.yaml
+├── prometheus/
+│   └── prometheus-values.yaml
+├── manifests/
+│   └── monitoring-stack.yaml
+└── README.md
 ```
 
-## Become a Cloud and DevOps Engineer
+---
 
-Learn every tool that matters: [https://rslim087a.github.io/rayanslim](https://rslim087a.github.io/rayanslim)
+## Author
+
+**Tushar** ([@i-am-tushaar](https://github.com/i-am-tushaar))
